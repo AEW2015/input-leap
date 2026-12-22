@@ -59,6 +59,9 @@ public:
     void initSsl(bool server);
     bool load_certificates(const inputleap::fs::path& path);
 
+protected:
+    EJobResult readSecureData(void* buffer, int capacity);
+
 private:
     // SSL
     void initContext(bool server); // may only be called with ssl_mutex_ acquired

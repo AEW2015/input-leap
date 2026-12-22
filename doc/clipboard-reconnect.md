@@ -48,8 +48,12 @@ The receiver matters. In a Windows loopback comparison, limiting only the
 server's TLS reads to the 4 KiB used by 3.0.2 stalled a single bitmap at
 1,048,576 bytes and triggered the nine-second server heartbeat timeout.
 Reading a full TLS record on each endpoint allowed both directions to
-complete with the default timeout. Updating the client alone leaves the
-older server receive path in use.
+complete with the default timeout. An updated sender also limits the
+plaintext in each outgoing TLS record to 4 KiB so older receivers can
+drain a record in one read. The authenticatedTransferToLegacyReader test
+repeats the bitmap, file and text checks with a client that reads at most
+4 KiB per call. That test models the older read size only. Verify the
+actual running executable on both PCs for mixed-version trials.
 
 ## Other builds
 

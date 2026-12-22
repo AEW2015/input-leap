@@ -31,6 +31,7 @@
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <stdexcept>
 #include <cstring>
 #include <cstdlib>
 #include <memory>
@@ -148,11 +149,17 @@ SecureSocket::doRead()
     // Drain a whole TLS record before yielding to the socket poller. Bytes
     // buffered inside OpenSSL do not produce another Winsock read event.
     std::uint8_t buffer[SSL3_RT_MAX_PLAIN_LENGTH];
+    return readSecureData(buffer, sizeof(buffer));
+}
+
+TCPSocket::EJobResult
+SecureSocket::readSecureData(void* buffer, int capacity)
+{
     int bytesRead = 0;
     int status = 0;
 
     if (isSecureReady()) {
-        status = secureRead(buffer, sizeof(buffer), bytesRead);
+        status = secureRead(buffer, capacity, bytesRead);
         if (status < 0) {
             return kBreak;
         }
@@ -175,7 +182,7 @@ SecureSocket::doRead()
                 break;
             }
 
-            status = secureRead(buffer, sizeof(buffer), bytesRead);
+            status = secureRead(buffer, capacity, bytesRead);
             if (status < 0) {
                 return kBreak;
             }
@@ -389,12 +396,19 @@ SecureSocket::initContext(bool server)
     // create new context from method
     SSL_METHOD* m = const_cast<SSL_METHOD*>(method);
     m_ssl->m_context = SSL_CTX_new(m);
+    if (m_ssl->m_context == nullptr) {
+        throw std::runtime_error("could not create TLS context: " + getError());
+    }
 
     // drop SSLv3 support
     SSL_CTX_set_options(m_ssl->m_context, SSL_OP_NO_SSLv3);
 
-    if (m_ssl->m_context == nullptr) {
-        showError("");
+    // Older peers read 4096 bytes at a time. When their input buffer fills
+    // mid-record, bytes left inside OpenSSL may never trigger another read
+    // event. Keep records within that read size in both directions, while
+    // still letting OpenSSL batch large writes and our reader accept 16 KiB.
+    if (SSL_CTX_set_max_send_fragment(m_ssl->m_context, 4096) != 1) {
+        LOG_WARN("could not set TLS record size for older receivers");
     }
 
     if (security_level_ == ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED) {

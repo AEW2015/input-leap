@@ -34,6 +34,7 @@
 #include "net/SocketMultiplexer.h"
 #include "net/NetworkAddress.h"
 #include "net/TCPSocketFactory.h"
+#include "net/SecureSocket.h"
 #include "net/FingerprintDatabase.h"
 #include "net/SecureUtils.h"
 #include "common/DataDirectories.h"
@@ -89,7 +90,8 @@ public:
     }
 
     void sendMockData(const EventTarget* eventTarget);
-    void transferToClient(ConnectionSecurityLevel security);
+    void authenticatedTransfer(bool legacyReader);
+    void transferToClient(ConnectionSecurityLevel security, bool legacyReader = false);
 
     void sendToClient_mockData_handle_client_connected(ClientListener* listener, const std::string& bitmap);
 
@@ -117,6 +119,16 @@ TEST_F(NetworkTests, sendToClient_mockData)
 
 TEST_F(NetworkTests, authenticatedLoopbackTransfer)
 {
+    authenticatedTransfer(false);
+}
+
+TEST_F(NetworkTests, authenticatedTransferToLegacyReader)
+{
+    authenticatedTransfer(true);
+}
+
+void NetworkTests::authenticatedTransfer(bool legacyReader)
+{
     // Use a new profile just for this process and trust only the ephemeral
     // certificate shared by the two loopback endpoints.
     const auto profile = fs::current_path() / ("test-tls-" + std::to_string(std::random_device{}()));
@@ -134,8 +146,38 @@ TEST_F(NetworkTests, authenticatedLoopbackTransfer)
     trust.add_trusted(get_pem_file_cert_fingerprint(pem, FingerprintType::SHA256));
     trust.write(DataDirectories::trusted_servers_ssl_fingerprints_path());
     trust.write(DataDirectories::trusted_clients_ssl_fingerprints_path());
-    transferToClient(ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED);
+    transferToClient(ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED, legacyReader);
 }
+
+// Model the 3.0.2 receiver with its small TLS read buffer and normal socket
+// polling. Both endpoints still use the same certificate checks.
+class LegacyReadSocket : public SecureSocket {
+public:
+    using SecureSocket::SecureSocket;
+    EJobResult doRead() override
+    {
+        std::uint8_t buffer[4096];
+        return readSecureData(buffer, sizeof(buffer));
+    }
+};
+
+class LegacyReadSocketFactory : public TCPSocketFactory {
+public:
+    LegacyReadSocketFactory(IEventQueue* events, SocketMultiplexer* mux) :
+        TCPSocketFactory(events, mux), events_(events), mux_(mux) {}
+
+    std::unique_ptr<IDataSocket> create(IArchNetwork::EAddressFamily family,
+                                        ConnectionSecurityLevel security) const override
+    {
+        auto socket = std::make_unique<LegacyReadSocket>(events_, mux_, family, security);
+        socket->initSsl(false);
+        return socket;
+    }
+
+private:
+    IEventQueue* events_;
+    SocketMultiplexer* mux_;
+};
 
 // Capture clipboard bytes at the client boundary without using the OS clipboard.
 class ClipboardTestClient : public Client {
@@ -209,7 +251,7 @@ private:
     TestEventQueue& events_;
 };
 
-void NetworkTests::transferToClient(ConnectionSecurityLevel security)
+void NetworkTests::transferToClient(ConnectionSecurityLevel security, bool legacyReader)
 {
     // server and client
     NetworkAddress serverAddress(TEST_HOST, TEST_PORT);
@@ -254,7 +296,9 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
     // client
     NiceMock<ClipboardTestScreen> clientScreen;
     SocketMultiplexer clientSocketMultiplexer;
-    TCPSocketFactory* clientSocketFactory = new TCPSocketFactory(&m_events, &clientSocketMultiplexer);
+    TCPSocketFactory* clientSocketFactory = legacyReader
+        ? new LegacyReadSocketFactory(&m_events, &clientSocketMultiplexer)
+        : new TCPSocketFactory(&m_events, &clientSocketMultiplexer);
 
     ON_CALL(clientScreen, getShape(_, _, _, _)).WillByDefault(Invoke(getScreenShape));
     ON_CALL(clientScreen, getCursorPos(_, _)).WillByDefault(Invoke(getCursorPos));
@@ -271,10 +315,12 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
                                IScreen::ClipboardInfo{kClipboardClipboard, 0}));
     };
     bool receivedFile = false;
-    m_events.add_handler(EventType::CLIENT_DISCONNECTED, client.get_event_target(), [&](const auto&) {
+    auto connectionLost = [&](const auto&) {
         ADD_FAILURE() << "connection closed during transfer or idle heartbeat check";
         m_events.raiseQuitEvent();
-    });
+    };
+    m_events.add_handler(EventType::CLIENT_DISCONNECTED, client.get_event_target(), connectionLost);
+    m_events.add_handler(EventType::CLIENT_CONNECTION_FAILED, client.get_event_target(), connectionLost);
     m_events.add_handler(EventType::FILE_RECEIVE_COMPLETED, &client, [&](const auto&)
     {
         receivedFile = true;
@@ -287,7 +333,6 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
         }
 
         // Send a distinct bitmap back on the same authenticated connection.
-        server.setActive(&primaryClient);
         clientScreen.bitmap.swap(bitmap);
         clientScreen.bitmap.back() ^= 1;
         grabClipboard();
@@ -300,7 +345,6 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
     m_events.loop();
     EXPECT_TRUE(receivedFile);
     EXPECT_TRUE(client.isConnected());
-    server.setActive(&primaryClient);
     if (clientArgs.m_enableCrypto && client.isConnected()) {
         EXPECT_EQ(2u, clientScreen.reads);
         EXPECT_EQ(1u, primaryClient.updates);
@@ -326,6 +370,7 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
     }
     m_events.remove_handler(EventType::CLIENT_LISTENER_CONNECTED, &listener);
     m_events.remove_handler(EventType::CLIENT_DISCONNECTED, client.get_event_target());
+    m_events.remove_handler(EventType::CLIENT_CONNECTION_FAILED, client.get_event_target());
     m_events.remove_handler(EventType::FILE_RECEIVE_COMPLETED, &client);
     m_events.cleanupQuitTimeout();
 }
@@ -520,10 +565,12 @@ void NetworkTests::sendToClient_mockData_handle_client_connected(ClientListener*
         throw std::runtime_error("client is null");
     }
 
-    BaseClientProxy* bcp = client;
-    server->adoptClient(bcp);
-    server->setActive(bcp);
-
+    server->adoptClient(client);
+    // Send the synthetic file directly to the proxy. Keeping the mock
+    // primary active avoids a desktop cursor warp on a failed transfer.
+    m_events.add_handler(EventType::FILE_CHUNK_SENDING, client, [client](const Event& event) {
+        client->file_chunk_sending(event.get_data_as<FileChunk>());
+    });
     if (!bitmap.empty()) {
         Clipboard clipboard;
         clipboard.open(0);
@@ -534,7 +581,7 @@ void NetworkTests::sendToClient_mockData_handle_client_connected(ClientListener*
         client->setClipboardDirty(kClipboardClipboard, true);
         client->setClipboard(kClipboardClipboard, &clipboard);
     }
-    sendMockData(server);
+    sendMockData(client);
 }
 
 void NetworkTests::sendToClient_mockFile_handle_client_connected(const Event&,
