@@ -26,6 +26,8 @@
 #include "base/Event.h"
 #include "base/EventTarget.h"
 
+#include <string>
+
 namespace inputleap {
 
 class Client;
@@ -51,7 +53,7 @@ public:
 
     void onInfoChanged();
     bool onGrabClipboard(ClipboardID);
-    void onClipboardChanged(ClipboardID, const IClipboard*);
+    void onClipboardChanged(ClipboardID, const std::string& data);
 
     //@}
 

@@ -22,6 +22,7 @@
 #include "platform/MSWindowsDropTarget.h"
 #include "client/Client.h"
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsClipboardAccess.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -382,8 +383,11 @@ void MSWindowsScreen::send_drag_thread()
 }
 
 bool
-MSWindowsScreen::setClipboard(ClipboardID, const IClipboard* src)
+MSWindowsScreen::setClipboard(ClipboardID id, const IClipboard* src)
 {
+    if (!MSWindowsClipboardAccess::supports(id)) {
+        return false;
+    }
     MSWindowsClipboard dst(m_window);
     if (src != nullptr) {
         // save clipboard data
@@ -394,9 +398,9 @@ MSWindowsScreen::setClipboard(ClipboardID, const IClipboard* src)
         if (!dst.open(0)) {
             return false;
         }
-        dst.clear();
+        const bool cleared = dst.clear();
         dst.close();
-        return true;
+        return cleared;
     }
 }
 
@@ -417,8 +421,7 @@ MSWindowsScreen::checkClipboards()
     if (m_ownClipboard && !MSWindowsClipboard::is_owned_by_us()) {
         LOG_DEBUG("clipboard changed: lost ownership and no notification received");
         m_ownClipboard = false;
-        sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardClipboard);
-        sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardSelection);
+        sendClipboardGrabbed();
     }
 }
 
@@ -493,11 +496,13 @@ const EventTarget* MSWindowsScreen::get_event_target() const
 }
 
 bool
-MSWindowsScreen::getClipboard(ClipboardID, IClipboard* dst) const
+MSWindowsScreen::getClipboard(ClipboardID id, IClipboard* dst) const
 {
+    if (!MSWindowsClipboardAccess::supports(id)) {
+        return false;
+    }
     MSWindowsClipboard src(m_window);
-    Clipboard::copy(dst, &src);
-    return true;
+    return Clipboard::copy(dst, &src);
 }
 
 void MSWindowsScreen::getShape(std::int32_t& x, std::int32_t& y, std::int32_t& w,
@@ -884,12 +889,12 @@ void MSWindowsScreen::sendEvent(EventType type, EventDataBase* data)
     m_events->add_event(type, get_event_target(), data);
 }
 
-void MSWindowsScreen::sendClipboardEvent(EventType type, ClipboardID id)
+void MSWindowsScreen::sendClipboardGrabbed()
 {
     ClipboardInfo info;
-    info.m_id = id;
+    info.m_id = kClipboardClipboard;
     info.m_sequenceNumber = m_sequenceNumber;
-    sendEvent(type, create_event_data<ClipboardInfo>(info));
+    sendEvent(EventType::CLIPBOARD_GRABBED, create_event_data<ClipboardInfo>(info));
 }
 
 void MSWindowsScreen::handle_system_event(const Event& event)
@@ -1453,8 +1458,7 @@ MSWindowsScreen::onClipboardChange()
         if (m_ownClipboard) {
             LOG_DEBUG("clipboard changed: lost ownership");
             m_ownClipboard = false;
-            sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardClipboard);
-            sendClipboardEvent(EventType::CLIPBOARD_GRABBED, kClipboardSelection);
+            sendClipboardGrabbed();
         }
     }
     else if (!m_ownClipboard) {

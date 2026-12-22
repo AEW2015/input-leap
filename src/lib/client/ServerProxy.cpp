@@ -335,7 +335,11 @@ ServerProxy::EResult ServerProxy::parseMessage(const std::uint8_t* code)
 
 void ServerProxy::handle_keep_alive_alarm()
 {
-    LOG_NOTE("server is dead");
+    LOG_NOTE("server is dead (heartbeat timeout %.1f s)", m_keepAliveAlarm);
+    if (m_incomingClipboard.in_progress()) {
+        LOG_NOTE("clipboard from server interrupted after %zu of %zu bytes",
+                 m_incomingClipboard.data().size(), m_incomingClipboard.expected_size());
+    }
     m_client->disconnect("server is not responding");
 }
 
@@ -359,12 +363,11 @@ ServerProxy::onGrabClipboard(ClipboardID id)
 }
 
 void
-ServerProxy::onClipboardChanged(ClipboardID id, const IClipboard* clipboard)
+ServerProxy::onClipboardChanged(ClipboardID id, const std::string& data)
 {
-    std::string data = IClipboard::marshall(clipboard);
     LOG_DEBUG("sending clipboard %d seqnum=%d", id, m_seqNum);
 
-    StreamChunker::sendClipboard(data, data.size(), id, m_seqNum, m_events, this);
+    StreamChunker::sendClipboard(data, id, m_seqNum, m_events, this);
 }
 
 void

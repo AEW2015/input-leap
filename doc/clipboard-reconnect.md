@@ -37,10 +37,19 @@ and static libraries in `lib`. No administrator access or Qt is required.
 The script builds the Release client, server and daemon, checks both endpoint
 version strings and runs unit tests. It leaves installed programs and services
 alone. The optional loopback tests use ports 24802 and 24803. The TLS test
-creates a temporary certificate, checks a 16,000,000-byte bitmap payload
-byte for byte, then checks a 10 MiB file transfer on the same connection.
-These tests use mock screens and leave the system clipboard alone.
+creates a temporary certificate and checks a 4096 × 3072 32-bit bitmap
+in each direction. Each serialized clipboard is 50,331,700 bytes. The test
+also checks a 10 MiB file transfer and a failed clipboard read, then waits
+ten seconds and verifies a text copy on the same connection. These tests
+use mock screens and leave the system clipboard alone.
 See `out\windows-core\loopback.log` for details.
+
+The receiver matters. In a Windows loopback comparison, limiting only the
+server's TLS reads to the 4 KiB used by 3.0.2 stalled a single bitmap at
+1,048,576 bytes and triggered the nine-second server heartbeat timeout.
+Reading a full TLS record on each endpoint allowed both directions to
+complete with the default timeout. Updating the client alone leaves the
+older server receive path in use.
 
 ## Other builds
 
@@ -88,7 +97,45 @@ that the old child exits before a new one appears. On the server, verify that
 only one process is listening on the configured port. The watchdog does not
 clean up unrelated processes left by earlier installations.
 
-## Two-machine comparison
+## Two-machine bitmap test
+
+Build the same revision on both PCs. Keep a local mouse and keyboard
+available. Use the existing screen names, layout, TLS profiles and port.
+Save the server configuration to a persistent file before stopping the GUI
+server. Its automatically generated configuration may be temporary.
+Stop the installed server from its GUI and verify that its port is free.
+Start the test server with the same certificate and client authentication
+settings as the installation. For a server using the default profile and
+mutual authentication, run
+
+```powershell
+$server = '.\out\windows-core\bin\input-leaps.exe'
+& $server --version
+& $server -f --no-tray --debug DEBUG --name 'SERVER_NAME' -c 'PATH_TO_CONFIG' --address ':24800'
+```
+
+1. Start the test client as above. Confirm the version on each PC, TLS
+   negotiation, and a clipboard limit above 50,331,700 bytes. A limit of
+   100,000,000 bytes allows room for additional formats. Leave heartbeat
+   settings unchanged.
+2. Copy a 4096 × 3072 32-bit bitmap on the client and move to the server.
+   Check the pasted pixels and dimensions. For a bitmap alone, look for
+   one `queued clipboard 0 size=50331700` on the sender and a matching
+   `received` line on the receiver. Queuing alone does not prove delivery.
+   Windows should never queue a second copy on clipboard 1.
+3. Wait at least ten seconds, copy a short text string and verify it arrives
+   without a reconnect. Repeat in reverse with a different image, then repeat
+   while switching screens several times.
+4. If a disconnect occurs, record both clocks and the first error on each end.
+   A heartbeat timeout on the receiver during a partial clipboard transfer
+   now logs received and expected byte counts. Check for a later reconnect.
+   End the foreground processes with Ctrl+C and start the installed server
+   and client from their GUIs to restore the previous setup.
+
+Windows publishes its native clipboard as ID 0. X11 PRIMARY (ID 1) remains
+separate. Use explicit Copy on X11 to share a selection with Windows.
+
+## Optional size-limit comparison
 
 Keep local input available on both machines. Save the original configuration.
 Keep TLS and heartbeat settings unchanged. Avoid running two servers on the same port.

@@ -119,6 +119,7 @@ public:
 #ifdef INPUTLEAP_TEST_ENV
     Server() : m_mock(true), m_config(nullptr) { }
     void setActive(BaseClientProxy* active) { m_active = active; }
+    void switchScreenForTest(BaseClientProxy* dst) { switchScreen(dst, 0, 0, false); }
 #endif
 
     //! @name manipulators
@@ -380,6 +381,8 @@ private:
 
     public:
         Clipboard m_clipboard;
+        // Empty until a successful read. A deliberately cleared clipboard
+        // serializes to a four-byte format count and is eligible for delivery.
         std::string m_clipboardData;
         std::string m_clipboardOwner;
         std::uint32_t m_clipboardSeqNum;

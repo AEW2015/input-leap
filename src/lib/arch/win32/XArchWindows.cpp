@@ -50,7 +50,7 @@ std::string error_code_to_string_winsock(int err)
     static const struct { int m_code; const char* m_msg; } s_netErrorCodes[] = {
         /* 10004 */{WSAEINTR,           "The (blocking) call was canceled via WSACancelBlockingCall"},
         /* 10009 */{WSAEBADF,           "Bad file handle"},
-        /* 10013 */{WSAEACCES,          "The requested address is a broadcast address, but the appropriate flag was not set"},
+        /* 10013 */{WSAEACCES,          "Socket access denied (WSAEACCES 10013). Check firewall rules and socket permissions"},
         /* 10014 */{WSAEFAULT,          "WSAEFAULT"},
         /* 10022 */{WSAEINVAL,          "WSAEINVAL"},
         /* 10024 */{WSAEMFILE,          "No more file descriptors available"},

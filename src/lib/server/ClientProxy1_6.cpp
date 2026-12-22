@@ -261,19 +261,28 @@ void ClientProxy1_6::handle_write_error()
 void ClientProxy1_6::handle_flatline()
 {
     // didn't get a heartbeat fast enough.  assume client is dead.
-    LOG_NOTE("client \"%s\" is dead", getName().c_str());
+    LOG_NOTE("client \"%s\" is dead (heartbeat timeout %.1f s)", getName().c_str(), m_heartbeatAlarm);
+    if (m_incomingClipboard.in_progress()) {
+        LOG_NOTE("clipboard from \"%s\" interrupted after %zu of %zu bytes",
+                 getName().c_str(), m_incomingClipboard.data().size(), m_incomingClipboard.expected_size());
+    }
     disconnect();
 }
 
 void ClientProxy1_6::handle_clipboard_sending_event(const Event& event)
 {
-    get_conn().send_clipboard_chunk_1_6(event.get_data_as<ClipboardChunk>());
+    // Only the server sends keepalives. Keep them interleaved with data
+    // without queueing a separate event per chunk on both endpoints.
+    const auto& chunk = event.get_data_as<ClipboardChunk>();
+    if (chunk.mark_ == kDataChunk) {
+        keepAlive();
+    }
+    get_conn().send_clipboard_chunk_1_6(chunk);
 }
 
 bool ClientProxy1_6::getClipboard(ClipboardID id, IClipboard* clipboard) const
 {
-    Clipboard::copy(clipboard, &m_clipboard[id].m_clipboard);
-    return true;
+    return Clipboard::copy(clipboard, &m_clipboard[id].m_clipboard);
 }
 
 void ClientProxy1_6::getShape(std::int32_t& x, std::int32_t& y, std::int32_t& w,
@@ -315,10 +324,9 @@ void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard* clipboard)
 
         std::string data = m_clipboard[id].m_clipboard.marshall();
 
-        size_t size = data.size();
         LOG_DEBUG("sending clipboard %d to \"%s\"", id, getName().c_str());
 
-        StreamChunker::sendClipboard(data, size, id, 0, m_events, this);
+        StreamChunker::sendClipboard(data, id, 0, m_events, this);
     }
 }
 

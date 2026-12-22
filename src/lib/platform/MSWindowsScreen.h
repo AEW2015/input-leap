@@ -148,7 +148,7 @@ private:
 public: // HACK
     void sendEvent(EventType type, EventDataBase* = nullptr);
 private: // HACK
-    void sendClipboardEvent(EventType type, ClipboardID id);
+    void sendClipboardGrabbed();
 
     // handle message before it gets dispatched.  returns true iff
     // the message should not be dispatched.

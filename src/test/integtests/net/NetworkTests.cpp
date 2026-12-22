@@ -37,6 +37,7 @@
 #include "net/FingerprintDatabase.h"
 #include "net/SecureUtils.h"
 #include "common/DataDirectories.h"
+#include "base/EventQueueTimer.h"
 #include "base/finally.h"
 #include "mt/Thread.h"
 #include "base/Log.h"
@@ -91,7 +92,6 @@ public:
     void transferToClient(ConnectionSecurityLevel security);
 
     void sendToClient_mockData_handle_client_connected(ClientListener* listener, const std::string& bitmap);
-    void sendToClient_mockData_file_receive_completed(const Event&);
 
     void sendToClient_mockFile_handle_client_connected(const Event&, ClientListener* listener);
     void sendToClient_mockFile_file_receive_completed(const Event& event);
@@ -151,6 +151,64 @@ public:
     std::string bitmap;
 };
 
+class ClipboardTestScreen : public MockScreen {
+public:
+    bool getClipboard(ClipboardID id, IClipboard* clipboard) const override
+    {
+        EXPECT_EQ(kClipboardClipboard, id);
+        ++reads;
+        if (!clipboard->open(reads)) {
+            return false;
+        }
+        clipboard->clear();
+        // Simulate a failed read with partial data. Only the next successful
+        // clipboard notification should make it to the primary screen.
+        if (reads == 1) {
+            clipboard->add(IClipboard::kBitmap, "partial");
+        } else if (reads == 2) {
+            clipboard->add(IClipboard::kBitmap, bitmap);
+        } else {
+            clipboard->add(IClipboard::kText, "after heartbeat");
+        }
+        clipboard->close();
+        return reads > 1;
+    }
+
+    mutable unsigned reads = 0;
+    std::string bitmap;
+};
+
+class ClipboardTestPrimary : public MockPrimaryClient {
+public:
+    explicit ClipboardTestPrimary(TestEventQueue& events) : events_(events) {}
+
+    void grabClipboard(ClipboardID id) override
+    {
+        EXPECT_EQ(kClipboardClipboard, id);
+    }
+
+    void setClipboard(ClipboardID id, const IClipboard* clipboard) override
+    {
+        EXPECT_EQ(kClipboardClipboard, id);
+        ASSERT_TRUE(clipboard->open(0));
+        ++updates;
+        if (updates == 1) {
+            bitmap = clipboard->get(IClipboard::kBitmap);
+        } else {
+            text = clipboard->get(IClipboard::kText);
+        }
+        clipboard->close();
+        events_.raiseQuitEvent();
+    }
+
+    unsigned updates = 0;
+    std::string bitmap;
+    std::string text;
+
+private:
+    TestEventQueue& events_;
+};
+
 void NetworkTests::transferToClient(ConnectionSecurityLevel security)
 {
     // server and client
@@ -164,15 +222,18 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
                             std::make_unique<TCPSocketFactory>(&m_events, &serverSocketMultiplexer),
                             &m_events, security);
     NiceMock<MockScreen> serverScreen;
-    NiceMock<MockPrimaryClient> primaryClient;
+    NiceMock<ClipboardTestPrimary> primaryClient(m_events);
     NiceMock<MockConfig> serverConfig;
     NiceMock<MockInputFilter> serverInputFilter;
 
     std::string bitmap;
     if (security == ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED) {
-        // Cross the socket buffer limit many times, including embedded nulls.
-        bitmap.resize(16000000);
-        for (std::size_t i = 0; i < bitmap.size(); ++i) {
+        // A 4096 x 3072 32-bit DIB with a 40-byte BITMAPINFOHEADER. The
+        // serialized clipboard adds 12 bytes for format count, ID and size.
+        const char header[40] = {40, 0, 0, 0, 0, 16, 0, 0, 0, 12, 0, 0, 1, 0, 32, 0};
+        bitmap.assign(header, sizeof(header));
+        bitmap.resize(sizeof(header) + 4096 * 3072 * 4);
+        for (std::size_t i = sizeof(header); i < bitmap.size(); ++i) {
             bitmap[i] = static_cast<char>(i % 251);
         }
     }
@@ -188,11 +249,10 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
     ServerArgs serverArgs;
     serverArgs.m_enableDragDrop = true;
     Server server(serverConfig, &primaryClient, &serverScreen, &m_events, serverArgs);
-    server.m_mock = true;
     listener.setServer(&server);
 
     // client
-    NiceMock<MockScreen> clientScreen;
+    NiceMock<ClipboardTestScreen> clientScreen;
     SocketMultiplexer clientSocketMultiplexer;
     TCPSocketFactory* clientSocketFactory = new TCPSocketFactory(&m_events, &clientSocketMultiplexer);
 
@@ -205,18 +265,67 @@ void NetworkTests::transferToClient(ConnectionSecurityLevel security)
     clientArgs.m_enableCrypto = security != ConnectionSecurityLevel::PLAINTEXT;
     ClipboardTestClient client(&m_events, "stub", serverAddress, clientSocketFactory, &clientScreen, clientArgs);
 
-    m_events.add_handler(EventType::FILE_RECEIVE_COMPLETED, &client,
-                         [this](const auto& e)
+    auto grabClipboard = [&] {
+        m_events.add_event(EventType::CLIPBOARD_GRABBED, client.get_event_target(),
+                           create_event_data<IScreen::ClipboardInfo>(
+                               IScreen::ClipboardInfo{kClipboardClipboard, 0}));
+    };
+    bool receivedFile = false;
+    m_events.add_handler(EventType::CLIENT_DISCONNECTED, client.get_event_target(), [&](const auto&) {
+        ADD_FAILURE() << "connection closed during transfer or idle heartbeat check";
+        m_events.raiseQuitEvent();
+    });
+    m_events.add_handler(EventType::FILE_RECEIVE_COMPLETED, &client, [&](const auto&)
     {
-        sendToClient_mockData_file_receive_completed(e);
+        receivedFile = true;
+        EXPECT_TRUE(client.isReceivedFileSizeValid());
+        EXPECT_EQ(kMockDataSize, client.getReceivedFileData().size());
+        EXPECT_TRUE(client.bitmap == bitmap);
+        if (bitmap.empty()) {
+            m_events.raiseQuitEvent();
+            return;
+        }
+
+        // Send a distinct bitmap back on the same authenticated connection.
+        server.setActive(&primaryClient);
+        clientScreen.bitmap.swap(bitmap);
+        clientScreen.bitmap.back() ^= 1;
+        grabClipboard();
+        grabClipboard();
     });
 
     client.connect();
 
-    m_events.initQuitTimeout(10);
+    m_events.initQuitTimeout(clientArgs.m_enableCrypto ? 30 : 10);
     m_events.loop();
-    EXPECT_TRUE(client.bitmap == bitmap);
+    EXPECT_TRUE(receivedFile);
+    EXPECT_TRUE(client.isConnected());
+    server.setActive(&primaryClient);
+    if (clientArgs.m_enableCrypto && client.isConnected()) {
+        EXPECT_EQ(2u, clientScreen.reads);
+        EXPECT_EQ(1u, primaryClient.updates);
+        EXPECT_TRUE(primaryClient.bitmap == clientScreen.bitmap);
+
+        // Exercise idle keepalives past the normal disconnect deadline, then
+        // prove the same connection can still carry a fresh clipboard update.
+        const double idle = kKeepAliveRate * kKeepAlivesUntilDeath + 1.0;
+        auto* timer = m_events.newOneShotTimer(idle, nullptr);
+        m_events.add_handler(EventType::TIMER, timer, [&](const auto&) {
+            if (client.isConnected() && server.getNumClients() == 2) {
+                grabClipboard();
+            } else {
+                ADD_FAILURE() << "lost connection after bitmap transfer";
+                m_events.raiseQuitEvent();
+            }
+        });
+        m_events.loop();
+        m_events.remove_handler(EventType::TIMER, timer);
+        m_events.deleteTimer(timer);
+        EXPECT_EQ(2u, primaryClient.updates);
+        EXPECT_EQ("after heartbeat", primaryClient.text);
+    }
     m_events.remove_handler(EventType::CLIENT_LISTENER_CONNECTED, &listener);
+    m_events.remove_handler(EventType::CLIENT_DISCONNECTED, client.get_event_target());
     m_events.remove_handler(EventType::FILE_RECEIVE_COMPLETED, &client);
     m_events.cleanupQuitTimeout();
 }
@@ -421,18 +530,11 @@ void NetworkTests::sendToClient_mockData_handle_client_connected(ClientListener*
         clipboard.clear();
         clipboard.add(IClipboard::kBitmap, bitmap);
         clipboard.close();
+        EXPECT_EQ(50331700u, clipboard.marshall().size());
         client->setClipboardDirty(kClipboardClipboard, true);
         client->setClipboard(kClipboardClipboard, &clipboard);
     }
     sendMockData(server);
-}
-
-void NetworkTests::sendToClient_mockData_file_receive_completed(const Event& event)
-{
-    auto* client = const_cast<Client*>(static_cast<const Client*>(event.getTarget()));
-    EXPECT_TRUE(client->isReceivedFileSizeValid());
-
-    m_events.raiseQuitEvent();
 }
 
 void NetworkTests::sendToClient_mockFile_handle_client_connected(const Event&,

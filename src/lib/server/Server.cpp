@@ -51,6 +51,7 @@
 #include <fstream>
 #include <ctime>
 #include <stdexcept>
+#include <utility>
 
 namespace inputleap {
 
@@ -114,7 +115,6 @@ Server::Server(
 			clipboard.m_clipboard.clear();
 			clipboard.m_clipboard.close();
 		}
-		clipboard.m_clipboardData   = clipboard.m_clipboard.marshall();
 	}
 
     // install event handlers
@@ -459,8 +459,8 @@ void Server::switchScreen(BaseClientProxy* dst, std::int32_t x, std::int32_t y, 
 		if (m_enableClipboard) {
 			// send the clipboard data to new active screen
 			for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-				// Hackity hackity hack
-				if (m_clipboards[id].m_clipboard.marshall().size() > m_maximumClipboardSize) {
+				const auto& data = m_clipboards[id].m_clipboardData;
+				if (data.empty() || data.size() > m_maximumClipboardSize) {
 					continue;
 				}
 				m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
@@ -1202,7 +1202,7 @@ void Server::handle_clipboard_grabbed(const Event& event, BaseClientProxy* grabb
 		clipboard.m_clipboard.clear();
 		clipboard.m_clipboard.close();
 	}
-	clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+	clipboard.m_clipboardData.clear();
 
 	// tell all other screens to take ownership of clipboard.  tell the
 	// grabber that it's clipboard isn't dirty.
@@ -1465,6 +1465,7 @@ void Server::onClipboardChanged(BaseClientProxy* sender, ClipboardID id, std::ui
 
 	// get data
 	if (!sender->getClipboard(id, &clipboard.m_clipboard)) {
+		clipboard.m_clipboardData.clear();
 		LOG_DEBUG("ignored screen \"%s\" update of clipboard %d (failed to get clipboard)",
 				clipboard.m_clipboardOwner.c_str(), id);
 		return;
@@ -1473,6 +1474,7 @@ void Server::onClipboardChanged(BaseClientProxy* sender, ClipboardID id, std::ui
 	// ignore if data hasn't changed
     std::string data = clipboard.m_clipboard.marshall();
 	if (data.size() > m_maximumClipboardSize) {
+		clipboard.m_clipboardData.clear();
 		LOG_NOTE("not updating clipboard because it's over the size limit (%zu bytes) configured by the server",
 			m_maximumClipboardSize);
 		return;
@@ -1484,7 +1486,7 @@ void Server::onClipboardChanged(BaseClientProxy* sender, ClipboardID id, std::ui
 
 	// got new data
 	LOG_INFO("screen \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-	clipboard.m_clipboardData = data;
+	clipboard.m_clipboardData = std::move(data);
 
 	// tell all clients except the sender that the clipboard is dirty
     for (auto index = m_clients.begin(); index != m_clients.end(); ++index) {

@@ -46,6 +46,7 @@ public:
 class ClipboardTransfer {
 public:
     int accept(const ClipboardChunk& chunk);
+    bool in_progress() const { return id_ != kClipboardEnd; }
     std::size_t expected_size() const { return expected_; }
     const std::string& data() const { return data_; }
 

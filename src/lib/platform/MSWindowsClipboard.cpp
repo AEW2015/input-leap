@@ -17,6 +17,7 @@
  */
 
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsClipboardAccess.h"
 
 #include "platform/MSWindowsClipboardTextConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
@@ -120,12 +121,10 @@ MSWindowsClipboard::open(Time time) const
 {
     LOG_DEBUG("open clipboard");
 
-    if (!OpenClipboard(m_window)) {
-        // unable to cause this in integ tests; but this can happen!
-        // * http://symless.com/pm/issues/86
-        // * http://symless.com/pm/issues/1256
-        // logging improved to see if we can catch more info next time.
-        LOG_WARN("failed to open clipboard: %d", GetLastError());
+    if (!MSWindowsClipboardAccess::tryOpen([this] { return OpenClipboard(m_window); },
+                                           [](DWORD ms) { Sleep(ms); })) {
+        const DWORD error = GetLastError();
+        LOG_WARN("failed to open clipboard: %lu", error);
         return false;
     }
 

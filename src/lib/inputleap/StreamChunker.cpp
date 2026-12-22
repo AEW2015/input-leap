@@ -105,36 +105,21 @@ void StreamChunker::sendFile(const char* filename, IEventQueue* events,
     s_isChunkingFile = false;
 }
 
-void StreamChunker::sendClipboard(std::string& data, std::size_t size, ClipboardID id,
+void StreamChunker::sendClipboard(const std::string& data, ClipboardID id,
                                   std::uint32_t sequence, IEventQueue* events,
                                   const EventTarget* event_target)
 {
     // send first message (data size)
-    ClipboardChunk size_message = ClipboardChunk::start(id, sequence, size);
+    ClipboardChunk size_message = ClipboardChunk::start(id, sequence, data.size());
 
     events->add_event(EventType::CLIPBOARD_SENDING, event_target,
                       create_event_data<ClipboardChunk>(size_message));
 
     // send clipboard chunk with a fixed size
-    size_t sentLength = 0;
-    size_t chunkSize = g_chunkSize;
-
-    while (true) {
-        events->add_event(EventType::FILE_KEEPALIVE, event_target);
-
-        // make sure we don't read too much from the mock data.
-        if (sentLength + chunkSize > size) {
-            chunkSize = size - sentLength;
-        }
-
+    for (std::size_t offset = 0; offset < data.size(); offset += g_chunkSize) {
         events->add_event(EventType::CLIPBOARD_SENDING, event_target,
                           create_event_data<ClipboardChunk>(
-                              ClipboardChunk::data(id, sequence, data.substr(sentLength, chunkSize))));
-
-        sentLength += chunkSize;
-        if (sentLength == size) {
-            break;
-        }
+                              ClipboardChunk::data(id, sequence, data.substr(offset, g_chunkSize))));
     }
 
     // send last message
@@ -143,7 +128,7 @@ void StreamChunker::sendClipboard(std::string& data, std::size_t size, Clipboard
     events->add_event(EventType::CLIPBOARD_SENDING, event_target,
                       create_event_data<ClipboardChunk>(end));
 
-    LOG_DEBUG("sent clipboard size=%zd", sentLength);
+    LOG_DEBUG("queued clipboard %d size=%zu", id, data.size());
 }
 
 void
