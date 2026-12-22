@@ -127,11 +127,9 @@ void StreamChunker::sendClipboard(std::string& data, std::size_t size, Clipboard
             chunkSize = size - sentLength;
         }
 
-        std::string chunk(data.substr(sentLength, chunkSize).c_str(), chunkSize);
-        ClipboardChunk data_chunk = ClipboardChunk::data(id, sequence, chunk);
-
         events->add_event(EventType::CLIPBOARD_SENDING, event_target,
-                          create_event_data<ClipboardChunk>(data_chunk));
+                          create_event_data<ClipboardChunk>(
+                              ClipboardChunk::data(id, sequence, data.substr(sentLength, chunkSize))));
 
         sentLength += chunkSize;
         if (sentLength == size) {

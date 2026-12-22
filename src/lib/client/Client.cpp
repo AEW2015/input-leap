@@ -396,9 +396,9 @@ Client::sendClipboard(ClipboardID id)
 
         // marshall the data
         std::string data = clipboard.marshall();
-        if (data.size() >= m_maximumClipboardSize) {
+        if (data.size() > m_maximumClipboardSize) {
             LOG_NOTE("Skipping clipboard transfer because the clipboard"
-                " contents exceeds the %zi MB size limit set by the server",
+                " contents exceed the server limit of %zu bytes",
                 m_maximumClipboardSize);
             return;
         }

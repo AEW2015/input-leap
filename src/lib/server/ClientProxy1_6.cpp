@@ -454,26 +454,32 @@ bool ClientProxy1_6::recvInfo()
 bool ClientProxy1_6::recvClipboard()
 {
     // parse message
-    static std::string dataCached;
-    ClipboardID id;
-    std::uint32_t seq;
-
-    int r = ClipboardChunk::assemble(getStream(), dataCached, id, seq);
-
+    ClipboardChunk chunk;
+    if (!chunk.read(getStream())) {
+        LOG_ERR("failed to read clipboard chunk");
+        return false;
+    }
+    const auto id = chunk.id_;
+    const auto& dataCached = m_incomingClipboard.data();
+    const int r = m_incomingClipboard.accept(chunk);
+    if (r == kError) {
+        LOG_ERR("discarding invalid clipboard transfer");
+        return true;
+    }
     if (r == kStart) {
-        size_t size = ClipboardChunk::getExpectedSize();
+        size_t size = m_incomingClipboard.expected_size();
         LOG_DEBUG("receiving clipboard %d size=%zd", id, size);
     } else if (r == kFinish) {
         LOG_DEBUG("received client \"%s\" clipboard %d seqnum=%d, size=%zd",
-                getName().c_str(), id, seq, dataCached.size());
+                getName().c_str(), id, chunk.sequence_, dataCached.size());
         // save clipboard
         m_clipboard[id].m_clipboard.unmarshall(dataCached, 0);
-        m_clipboard[id].m_sequenceNumber = seq;
+        m_clipboard[id].m_sequenceNumber = chunk.sequence_;
 
         // notify
         ClipboardInfo info;
         info.m_id = id;
-        info.m_sequenceNumber = seq;
+        info.m_sequenceNumber = chunk.sequence_;
         m_events->add_event(EventType::CLIPBOARD_CHANGED, get_event_target(),
                             create_event_data<ClipboardInfo>(info));
     }

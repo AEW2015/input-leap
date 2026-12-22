@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "inputleap/ClipboardChunk.h"
 #include "inputleap/clipboard_types.h"
 #include "inputleap/key_types.h"
 #include "inputleap/Fwd.h"
@@ -112,6 +113,7 @@ private:
     typedef EResult (ServerProxy::*MessageParser)(const std::uint8_t*);
 
     Client* m_client;
+    ClipboardTransfer m_incomingClipboard;
     inputleap::IStream* m_stream;
 
     std::uint32_t m_seqNum;

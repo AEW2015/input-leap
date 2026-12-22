@@ -20,13 +20,9 @@
 #include "inputleap/ProtocolUtil.h"
 #include "inputleap/protocol_types.h"
 #include "io/IStream.h"
-#include "base/Log.h"
-#include "base/String.h"
-#include <cstring>
+#include <utility>
 
 namespace inputleap {
-
-size_t ClipboardChunk::s_expectedSize = 0;
 
 ClipboardChunk ClipboardChunk::start(ClipboardID id, std::uint32_t sequence,
                                      const std::size_t& size)
@@ -40,13 +36,13 @@ ClipboardChunk ClipboardChunk::start(ClipboardID id, std::uint32_t sequence,
 }
 
 ClipboardChunk ClipboardChunk::data(ClipboardID id, std::uint32_t sequence,
-                                    const std::string& data)
+                                    std::string data)
 {
     ClipboardChunk chunk;
     chunk.id_ = id;
     chunk.sequence_ = sequence;
     chunk.mark_ = kDataChunk;
-    chunk.data_ = data;
+    chunk.data_ = std::move(data);
     return chunk;
 }
 
@@ -59,40 +55,9 @@ ClipboardChunk ClipboardChunk::end(ClipboardID id, std::uint32_t sequence)
     return chunk;
 }
 
-int ClipboardChunk::assemble(inputleap::IStream* stream, std::string& dataCached,
-                             ClipboardID& id, std::uint32_t& sequence)
+bool ClipboardChunk::read(IStream* stream)
 {
-    std::uint8_t mark;
-    std::string data;
-
-    if (!ProtocolUtil::readf(stream, kMsgDClipboard + 4, &id, &sequence, &mark, &data)) {
-        return kError;
-    }
-
-    if (mark == kDataStart) {
-        s_expectedSize = inputleap::string::stringToSizeType(data);
-        LOG_DEBUG("start receiving clipboard data");
-        dataCached.clear();
-        return kStart;
-    }
-    else if (mark == kDataChunk) {
-        dataCached.append(data);
-        return kNotFinish;
-    }
-    else if (mark == kDataEnd) {
-        // validate
-        if (id >= kClipboardEnd) {
-            return kError;
-        }
-        else if (s_expectedSize != dataCached.size()) {
-            LOG_ERR("corrupted clipboard data, expected size=%zd actual size=%zd", s_expectedSize, dataCached.size());
-            return kError;
-        }
-        return kFinish;
-    }
-
-    LOG_ERR("clipboard transmission failed: unknown error");
-    return kError;
+    return ProtocolUtil::readf(stream, kMsgDClipboard + 4, &id_, &sequence_, &mark_, &data_);
 }
 
 } // namespace inputleap

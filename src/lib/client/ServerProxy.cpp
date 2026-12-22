@@ -552,14 +552,20 @@ void
 ServerProxy::setClipboard()
 {
     // parse
-    static std::string dataCached;
-    ClipboardID id;
-    std::uint32_t seq;
-
-    int r = ClipboardChunk::assemble(m_stream, dataCached, id, seq);
-
+    ClipboardChunk chunk;
+    if (!chunk.read(m_stream)) {
+        LOG_ERR("failed to read clipboard chunk");
+        return;
+    }
+    const auto id = chunk.id_;
+    const auto& dataCached = m_incomingClipboard.data();
+    const int r = m_incomingClipboard.accept(chunk);
+    if (r == kError) {
+        LOG_ERR("discarding invalid clipboard transfer");
+        return;
+    }
     if (r == kStart) {
-        size_t size = ClipboardChunk::getExpectedSize();
+        size_t size = m_incomingClipboard.expected_size();
         LOG_DEBUG("receiving clipboard %d size=%zd", id, size);
     }
     else if (r == kFinish) {

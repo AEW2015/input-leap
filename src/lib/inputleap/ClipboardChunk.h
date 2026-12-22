@@ -32,21 +32,28 @@ class ClipboardChunk {
 public:
 
     static ClipboardChunk start(ClipboardID id, std::uint32_t sequence, const std::size_t& size);
-    static ClipboardChunk data(ClipboardID id, std::uint32_t sequence, const std::string& data);
+    static ClipboardChunk data(ClipboardID id, std::uint32_t sequence, std::string data);
     static ClipboardChunk end(ClipboardID id, std::uint32_t sequence);
 
-    static int assemble(inputleap::IStream* stream, std::string& dataCached, ClipboardID& id,
-                        std::uint32_t& sequence);
-
-    static size_t getExpectedSize() { return s_expectedSize; }
+    bool read(IStream* stream);
 
     std::uint8_t id_ = 0;
     std::uint32_t sequence_ = 0;
     std::uint8_t mark_ = 0;
     std::string data_;
+};
+
+class ClipboardTransfer {
+public:
+    int accept(const ClipboardChunk& chunk);
+    std::size_t expected_size() const { return expected_; }
+    const std::string& data() const { return data_; }
 
 private:
-    static size_t        s_expectedSize;
+    ClipboardID id_ = kClipboardEnd;
+    std::uint32_t sequence_ = 0;
+    std::size_t expected_ = 0;
+    std::string data_;
 };
 
 } // namespace inputleap

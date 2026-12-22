@@ -20,6 +20,7 @@
 
 #include "server/ClientProxy.h"
 #include "base/Fwd.h"
+#include "inputleap/ClipboardChunk.h"
 #include "inputleap/Clipboard.h"
 #include "inputleap/protocol_types.h"
 
@@ -105,6 +106,7 @@ protected:
         bool m_dirty;
     };
 
+    ClipboardTransfer m_incomingClipboard;
     ClientClipboard m_clipboard[kClipboardEnd];
 
 protected:
