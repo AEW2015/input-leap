@@ -68,6 +68,15 @@ TEST(ClientArgsParsingTests, parseClientArgs_addressArg_set_listen_address)
     EXPECT_EQ(true, result);
 }
 
+TEST(ClientArgsParsingTests, versionDoesNotRequireServerAddress)
+{
+    ArgParser parser(nullptr);
+    ClientArgs args;
+    const char* argv[] = {"stub", "--version"};
+    EXPECT_TRUE(parser.parseClientArgs(args, 2, argv));
+    EXPECT_TRUE(args.m_shouldExit);
+}
+
 TEST(ClientArgsParsingTests, parseClientArgs_noAddressArg_returnFalse)
 {
     NiceMock<MockArgParser> argParser;

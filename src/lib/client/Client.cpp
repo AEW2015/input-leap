@@ -40,7 +40,6 @@
 #include "base/Time.h"
 
 
-#include <climits>
 #include <cstring>
 #include <cstdlib>
 #include <sstream>
@@ -69,9 +68,7 @@ Client::Client(IEventQueue* events, const std::string& name, const NetworkAddres
     m_sendFileThread(nullptr),
     m_writeToDropDirThread(nullptr),
     m_useSecureNetwork(args.m_enableCrypto),
-    m_args(args),
-    m_enableClipboard(true),
-    m_maximumClipboardSize(INT_MAX)
+    m_args(args)
 {
     assert(m_socketFactory != nullptr);
     assert(m_screen != nullptr);
@@ -245,7 +242,7 @@ Client::leave()
 
     m_screen->leave();
 
-    if (m_enableClipboard) {
+    if (m_clipboardOptions.enabled()) {
         // send clipboards that we own and that have changed
         for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
             if (m_ownClipboard[id]) {
@@ -332,34 +329,18 @@ Client::screensaver(bool activate)
 void
 Client::resetOptions()
 {
+    m_clipboardOptions = {};
     m_screen->resetOptions();
 }
 
 void
 Client::setOptions(const OptionsList& options)
 {
-    for (auto index = options.begin(); index != options.end(); ++index) {
-        const OptionID id       = *index;
-        if (id == kOptionClipboardSharing) {
-            index++;
-            if (*index == static_cast<OptionValue>(false)) {
-                LOG_NOTE("clipboard sharing is disabled");
-            }
-            m_enableClipboard = *index;
-
-            break;
-        } else if (id == kOptionClipboardSharingSize) {
-            index++;
-            if (index != options.end()) {
-                m_maximumClipboardSize = *index;
-            }
-        }
-    }
-
-    if (m_enableClipboard && !m_maximumClipboardSize) {
-        m_enableClipboard = false;
-        LOG_NOTE("clipboard sharing is disabled because the server "
-                       "set the maximum clipboard size to 0");
+    m_clipboardOptions.apply(options);
+    if (!m_clipboardOptions.enabled()) {
+        LOG_NOTE("clipboard sharing is disabled");
+    } else {
+        LOG_DEBUG("clipboard sharing limit is %zu bytes", m_clipboardOptions.max_bytes);
     }
 
     m_screen->setOptions(options);
@@ -396,10 +377,10 @@ Client::sendClipboard(ClipboardID id)
 
         // marshall the data
         std::string data = clipboard.marshall();
-        if (data.size() > m_maximumClipboardSize) {
+        if (data.size() > m_clipboardOptions.max_bytes) {
             LOG_NOTE("Skipping clipboard transfer because the clipboard"
                 " contents exceed the server limit of %zu bytes",
-                m_maximumClipboardSize);
+                m_clipboardOptions.max_bytes);
             return;
         }
 
@@ -442,6 +423,10 @@ Client::setupConnecting()
     if (m_args.m_enableCrypto) {
         m_events->add_handler(EventType::DATA_SOCKET_SECURE_CONNECTED, m_stream->get_event_target(),
                               [this](const auto& e){ handle_connected(); });
+        // TCP can close during TLS negotiation, before setupConnection() installs
+        // the normal disconnect handler. Don't wait for the full connect timeout.
+        m_events->add_handler(EventType::SOCKET_DISCONNECTED, m_stream->get_event_target(),
+                              [this](const auto& e){ disconnect("disconnected during TLS handshake"); });
     }
     else {
         m_events->add_handler(EventType::DATA_SOCKET_CONNECTED, m_stream->get_event_target(),
@@ -466,8 +451,6 @@ Client::setupConnection()
                           [this](const auto& e){ handle_disconnected(); });
     m_events->add_handler(EventType::STREAM_OUTPUT_SHUTDOWN, m_stream->get_event_target(),
                           [this](const auto& e){ handle_disconnected(); });
-    m_events->add_handler(EventType::SOCKET_STOP_RETRY, m_stream->get_event_target(),
-                          [this](const auto& e){ handle_stop_retry(); });
 }
 
 void
@@ -498,6 +481,8 @@ Client::cleanupConnecting()
 {
     if (m_stream != nullptr) {
         m_events->remove_handler(EventType::DATA_SOCKET_CONNECTED, m_stream->get_event_target());
+        m_events->remove_handler(EventType::DATA_SOCKET_SECURE_CONNECTED, m_stream->get_event_target());
+        m_events->remove_handler(EventType::SOCKET_DISCONNECTED, m_stream->get_event_target());
         m_events->remove_handler(EventType::DATA_SOCKET_CONNECTION_FAILED,
                                 m_stream->get_event_target());
     }
@@ -512,7 +497,6 @@ Client::cleanupConnection()
         m_events->remove_handler(EventType::STREAM_INPUT_SHUTDOWN, m_stream->get_event_target());
         m_events->remove_handler(EventType::STREAM_OUTPUT_SHUTDOWN, m_stream->get_event_target());
         m_events->remove_handler(EventType::SOCKET_DISCONNECTED, m_stream->get_event_target());
-        m_events->remove_handler(EventType::SOCKET_STOP_RETRY, m_stream->get_event_target());
         cleanupStream();
     }
 }
@@ -556,7 +540,10 @@ Client::handle_connected()
     cleanupConnecting();
     setupConnection();
 
-    // reset clipboard state
+    // A disconnect while active has no corresponding leave event. Start the
+    // new session inactive so clipboard updates aren't deferred indefinitely.
+    m_active = false;
+    m_clipboardOptions = {};
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         m_ownClipboard[id]  = false;
         m_sentClipboard[id] = false;
@@ -611,7 +598,7 @@ void Client::handle_shape_changed()
 
 void Client::handle_clipboard_grabbed(const Event& event)
 {
-    if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
+    if (!m_clipboardOptions.enabled()) {
         return;
     }
 
@@ -672,11 +659,15 @@ void Client::handle_hello()
 
 void Client::handle_suspend()
 {
+    if (m_suspended) {
+        return;
+    }
     LOG_INFO("suspend");
-    m_suspended       = true;
-    bool wasConnected = isConnected();
-    disconnect(nullptr);
-    m_connectOnResume = wasConnected;
+    m_suspended = true;
+    if (isConnected() || isConnecting()) {
+        disconnect(nullptr);
+        m_connectOnResume = m_args.m_restartable;
+    }
 }
 
 void Client::handle_resume()
@@ -707,11 +698,6 @@ Client::onFileReceiveCompleted()
     if (isReceivedFileSizeValid()) {
         m_writeToDropDirThread = new Thread([this](){ write_to_drop_dir_thread(); });
     }
-}
-
-void Client::handle_stop_retry()
-{
-    m_args.m_restartable = false;
 }
 
 void Client::write_to_drop_dir_thread()

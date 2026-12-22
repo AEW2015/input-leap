@@ -70,7 +70,8 @@ ClientApp::ClientApp(IEventQueue* events, CreateTaskBarReceiverFunc createTaskBa
     App(events, createTaskBarReceiver, new ClientArgs()),
     m_client(nullptr),
     m_clientScreen(nullptr),
-    m_serverAddress(nullptr)
+    m_serverAddress(nullptr),
+    m_restartTimer(*events)
 {
 }
 
@@ -85,7 +86,7 @@ ClientApp::parseArgs(int argc, const char* const* argv)
     bool result = argParser.parseClientArgs(args(), argc, argv);
 
     if (!result || args().m_shouldExit) {
-        m_bye(kExitArgs);
+        m_bye(result ? kExitSuccess : kExitArgs);
     }
     else {
         // save server address
@@ -196,37 +197,6 @@ void ClientApp::updateStatus(const std::string& msg)
 }
 
 
-void
-ClientApp::resetRestartTimeout()
-{
-    // retry time can nolonger be changed
-    //s_retryTime = 0.0;
-}
-
-
-double
-ClientApp::nextRestartTimeout()
-{
-    // retry at a constant rate (Issue 52)
-    return RETRY_TIME;
-
-    /*
-    // choose next restart timeout.  we start with rapid retries
-    // then slow down.
-    if (s_retryTime < 1.0) {
-    s_retryTime = 1.0;
-    }
-    else if (s_retryTime < 3.0) {
-    s_retryTime = 3.0;
-    }
-    else {
-    s_retryTime = 5.0;
-    }
-    return s_retryTime;
-    */
-}
-
-
 void ClientApp::handle_screen_error()
 {
     LOG_CRIT("error on screen");
@@ -247,25 +217,10 @@ std::unique_ptr<Screen> ClientApp::open_client_screen()
 }
 
 void
-ClientApp::handle_client_restart(const Event&, EventQueueTimer* timer)
-{
-    // discard old timer
-    m_events->remove_handler(EventType::TIMER, timer);
-    m_events->deleteTimer(timer);
-
-    // reconnect
-    startClient();
-}
-
-
-void
 ClientApp::scheduleClientRestart(double retryTime)
 {
-    // install a timer and handler to retry later
     LOG_DEBUG("retry in %.0f seconds", retryTime);
-    EventQueueTimer* timer = m_events->newOneShotTimer(retryTime, nullptr);
-    m_events->add_handler(EventType::TIMER, timer,
-                          [this, timer](const Event& event) { handle_client_restart(event, timer); });
+    m_restartTimer.schedule(retryTime, [this]() { startClient(); });
 }
 
 
@@ -274,7 +229,7 @@ void ClientApp::handle_client_connected()
     // using CLOG_PRINT here allows the GUI to see that the client is connected
     // regardless of which log level is set
     LOG_PRINT("connected to server");
-    resetRestartTimeout();
+    m_restartTimer.cancel();
     updateStatus();
 }
 
@@ -291,7 +246,7 @@ void ClientApp::handle_client_failed(const Event& e)
     else {
         LOG_WARN("failed to connect to server: %s", info.m_what.c_str());
         if (!m_suspended) {
-            scheduleClientRestart(nextRestartTimeout());
+            scheduleClientRestart(RETRY_TIME);
         }
     }
 }
@@ -304,7 +259,7 @@ void ClientApp::handle_client_disconnected()
         m_events->add_event(EventType::QUIT);
     }
     else if (!m_suspended) {
-        scheduleClientRestart(nextRestartTimeout());
+        scheduleClientRestart(RETRY_TIME);
     }
     updateStatus();
 }
@@ -344,9 +299,9 @@ ClientApp::closeClient(Client* client)
         return;
     }
 
-    m_events->remove_handler(EventType::CLIENT_CONNECTED, client);
-    m_events->remove_handler(EventType::CLIENT_CONNECTION_FAILED, client);
-    m_events->remove_handler(EventType::CLIENT_DISCONNECTED, client);
+    m_events->remove_handler(EventType::CLIENT_CONNECTED, client->get_event_target());
+    m_events->remove_handler(EventType::CLIENT_CONNECTION_FAILED, client->get_event_target());
+    m_events->remove_handler(EventType::CLIENT_DISCONNECTED, client->get_event_target());
     delete client;
 }
 
@@ -408,6 +363,7 @@ ClientApp::startClient()
 void
 ClientApp::stopClient()
 {
+    m_restartTimer.cancel();
     closeClient(m_client);
     m_client = nullptr;
     m_clientScreen.reset();

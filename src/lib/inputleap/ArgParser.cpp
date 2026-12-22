@@ -196,16 +196,13 @@ ArgParser::parseClientArgs(ClientArgs& args, int argc, const char* const* argv)
             }
         }
 
-        if (args.network_address.empty())
+        if (!args.m_shouldExit && args.network_address.empty())
             throw XArgvParserError("a server address or name is required");
 
     } catch (XArgvParserError e) {
         LOG_PRINT("%s: %s" BYE, a.exename().c_str(), e.message.c_str(), a.exename().c_str());
         return false;
     }
-
-    if (args.m_shouldExit)
-        return true;
 
     return true;
 }

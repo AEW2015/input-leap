@@ -20,6 +20,7 @@
 
 #include "base/Fwd.h"
 #include "base/EventTarget.h"
+#include "client/ClipboardOptions.h"
 #include "inputleap/Fwd.h"
 #include "inputleap/IClient.h"
 #include "inputleap/Clipboard.h"
@@ -183,7 +184,6 @@ private:
     void handle_resume();
     void handle_file_chunk_sending(const Event& event);
     void handle_file_receive_completed(const Event&);
-    void handle_stop_retry();
     void onFileReceiveCompleted();
     void sendClipboardThread(void*);
 
@@ -214,9 +214,8 @@ private:
     Thread* m_sendFileThread;
     Thread* m_writeToDropDirThread;
     bool m_useSecureNetwork;
-    ClientArgs m_args;
-    bool m_enableClipboard;
-    size_t m_maximumClipboardSize;
+    const ClientArgs m_args;
+    ClipboardOptions m_clipboardOptions;
 };
 
 } // namespace inputleap

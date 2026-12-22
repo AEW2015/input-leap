@@ -31,15 +31,15 @@
 #include "base/log_outputters.h"
 #include "base/Log.h"
 #include "base/Time.h"
-#include "common/Version.h"
 
+#include <chrono>
+#include <memory>
 #include <sstream>
 #include <UserEnv.h>
 #include <Shellapi.h>
 
 namespace inputleap {
 
-#define MAXIMUM_WAIT_TIME 3
 enum {
     kOutputBufferSize = 4096
 };
@@ -72,13 +72,11 @@ MSWindowsWatchdog::MSWindowsWatchdog(
     m_commandChanged(false),
     m_stdOutWrite(nullptr),
     m_stdOutRead(nullptr),
+    m_outputThread(nullptr),
     m_ipcServer(ipcServer),
     m_ipcLogOutputter(ipcLogOutputter),
     m_elevateProcess(false),
-    m_processFailures(0),
-    m_processRunning(false),
     m_fileLogOutputter(nullptr),
-    m_autoElevated(false),
     m_daemonized(daemonized)
 {
 }
@@ -86,20 +84,56 @@ MSWindowsWatchdog::MSWindowsWatchdog(
 void
 MSWindowsWatchdog::startAsync()
 {
-    m_thread = new Thread([this](){ main_loop(); });
-    m_outputThread = new Thread([this](){ output_loop(); });
+    SECURITY_ATTRIBUTES saAttr;
+    saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
+    saAttr.bInheritHandle = TRUE;
+    saAttr.lpSecurityDescriptor = nullptr;
+
+    if (!CreatePipe(&m_stdOutRead, &m_stdOutWrite, &saAttr, 0)) {
+        throw std::runtime_error(error_code_to_string_windows(GetLastError()));
+    }
+
+    try {
+        m_outputThread = new Thread([this](){ output_loop(); });
+        m_thread = new Thread([this](){ main_loop(); });
+    } catch (...) {
+        stop();
+        throw;
+    }
 }
 
 void
 MSWindowsWatchdog::stop()
 {
-    m_monitoring = false;
+    {
+        std::lock_guard<std::mutex> lock(m_commandMutex);
+        m_monitoring = false;
+    }
+    m_commandReady.notify_one();
 
-    m_thread->wait(5);
-    delete m_thread;
+    // The watchdog owns the child until Windows signals its process handle.
+    // Neither thread may outlive this object or the IPC log outputter.
+    if (m_thread) {
+        m_thread->wait();
+        delete m_thread;
+        m_thread = nullptr;
+    }
 
-    m_outputThread->wait(5);
-    delete m_outputThread;
+    // Keep draining the pipe until the child has finished logging its exit.
+    m_readOutput = false;
+    if (m_outputThread) {
+        m_outputThread->wait();
+        delete m_outputThread;
+        m_outputThread = nullptr;
+    }
+    if (m_stdOutWrite) {
+        CloseHandle(m_stdOutWrite);
+        m_stdOutWrite = nullptr;
+    }
+    if (m_stdOutRead) {
+        CloseHandle(m_stdOutRead);
+        m_stdOutRead = nullptr;
+    }
 }
 
 HANDLE
@@ -117,6 +151,7 @@ MSWindowsWatchdog::duplicateProcessToken(HANDLE process, LPSECURITY_ATTRIBUTES s
         throw std::runtime_error(error_code_to_string_windows(GetLastError()));
     }
 
+    std::unique_ptr<void, decltype(&CloseHandle)> tokenOwner(sourceToken, CloseHandle);
     LOG_DEBUG("got token %i, duplicating", sourceToken);
 
     HANDLE newToken;
@@ -134,21 +169,21 @@ MSWindowsWatchdog::duplicateProcessToken(HANDLE process, LPSECURITY_ATTRIBUTES s
 }
 
 HANDLE
-MSWindowsWatchdog::getUserToken(LPSECURITY_ATTRIBUTES security)
+MSWindowsWatchdog::getUserToken(LPSECURITY_ATTRIBUTES security, bool elevated)
 {
     // always elevate if we are at the vista/7 login screen. we could also
     // elevate for the uac dialog (consent.exe) but this would be pointless,
     // since InputLeap would re-launch as non-elevated after the desk switch,
     // and so would be unusable with the new elevated process taking focus.
-    if (m_elevateProcess || m_autoElevated) {
-        LOG_DEBUG("getting elevated token, %s",
-            (m_elevateProcess ? "elevation required" : "at login screen"));
+    if (elevated) {
+        LOG_DEBUG("getting elevated token");
 
         HANDLE process;
         if (!m_session.isProcessInSession("winlogon.exe", &process)) {
             throw XMSWindowsWatchdogError("cannot get user token without winlogon.exe");
         }
 
+        std::unique_ptr<void, decltype(&CloseHandle)> processOwner(process, CloseHandle);
         return duplicateProcessToken(process, security);
     } else {
         LOG_DEBUG("getting non-elevated token");
@@ -158,8 +193,6 @@ MSWindowsWatchdog::getUserToken(LPSECURITY_ATTRIBUTES security)
 
 void MSWindowsWatchdog::main_loop()
 {
-    shutdownExistingProcesses();
-
     SendSas sendSasFunc = nullptr;
     HINSTANCE sasLib = LoadLibrary("sas.dll");
     if (sasLib) {
@@ -167,45 +200,50 @@ void MSWindowsWatchdog::main_loop()
         sendSasFunc = (SendSas)GetProcAddress(sasLib, "SendSAS");
     }
 
-    SECURITY_ATTRIBUTES saAttr;
-    saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
-    saAttr.bInheritHandle = TRUE;
-    saAttr.lpSecurityDescriptor = nullptr;
-
-    if (!CreatePipe(&m_stdOutRead, &m_stdOutWrite, &saAttr, 0)) {
-        throw std::runtime_error(error_code_to_string_windows(GetLastError()));
-    }
-
-    ZeroMemory(&m_processInfo, sizeof(PROCESS_INFORMATION));
-
+    int failures = 0;
     while (m_monitoring) {
         try {
-
-            if (m_processRunning && getCommand().empty()) {
-                LOG_INFO("process started but command is empty, shutting down");
-                shutdownExistingProcesses();
-                m_processRunning = false;
-                continue;
+            std::unique_lock<std::mutex> lock(m_commandMutex);
+            if (failures && !m_commandChanged) {
+                const int timeout = failures < 5 ? failures * 2 : 10;
+                LOG_INFO("backing off, wait=%ds, failures=%d", timeout, failures);
+                m_commandReady.wait_for(lock, std::chrono::seconds(timeout),
+                                        [this] { return !m_monitoring || m_commandChanged; });
+            }
+            if (!m_monitoring) {
+                break;
             }
 
-            if (m_processFailures != 0) {
-                // increasing backoff period, maximum of 10 seconds.
-                int timeout = (m_processFailures * 2) < 10 ? (m_processFailures * 2) : 10;
-                LOG_INFO("backing off, wait=%ds, failures=%d", timeout, m_processFailures);
-                inputleap::this_thread_sleep(timeout);
+            const bool changed = m_commandChanged;
+            m_commandChanged = false;
+            const auto command = getCommand();
+            const bool elevate = m_elevateProcess;
+            lock.unlock();
+
+            if (changed) {
+                failures = 0;
+            }
+            if (command.empty() || !m_child.handle() || changed || failures || m_session.hasChanged()) {
+                if (!shutdownProcess()) {
+                    ++failures;
+                    continue;
+                }
+                if (!command.empty()) {
+                    // Another IPC command may have arrived during shutdown.
+                    lock.lock();
+                    if (!m_monitoring || m_commandChanged) {
+                        continue;
+                    }
+                    lock.unlock();
+                    startProcess(command, elevate);
+                }
+                failures = 0;
             }
 
-            if (!getCommand().empty() && ((m_processFailures != 0) || m_session.hasChanged() || m_commandChanged)) {
-                startProcess();
-            }
-
-            if (m_processRunning && !isProcessActive()) {
-
-                m_processFailures++;
-                m_processRunning = false;
-
-                LOG_WARN("detected application not running, pid=%d",
-                    m_processInfo.dwProcessId);
+            const DWORD pid = m_child.pid();
+            if (pid && m_child.waitForExit(0)) {
+                ++failures;
+                LOG_WARN("detected application not running, pid=%lu", pid);
             }
 
             if (sendSasFunc != nullptr) {
@@ -230,21 +268,21 @@ void MSWindowsWatchdog::main_loop()
         }
         catch (std::exception& e) {
             LOG_ERR("failed to launch, error: %s", e.what());
-            m_processFailures++;
-            m_processRunning = false;
+            ++failures;
             continue;
         }
         catch (...) {
             LOG_ERR("failed to launch, unknown error.");
-            m_processFailures++;
-            m_processRunning = false;
+            ++failures;
             continue;
         }
     }
 
-    if (m_processRunning) {
-        LOG_DEBUG("terminated running process on exit");
-        shutdownProcess(m_processInfo.hProcess, m_processInfo.dwProcessId, 20);
+    if (!shutdownProcess()) {
+        LOG_ERR("process %lu did not exit when service stopped", m_child.pid());
+    }
+    if (sasLib) {
+        FreeLibrary(sasLib);
     }
 
     LOG_DEBUG("watchdog main thread finished");
@@ -253,9 +291,7 @@ void MSWindowsWatchdog::main_loop()
 bool
 MSWindowsWatchdog::isProcessActive()
 {
-    DWORD exitCode;
-    GetExitCodeProcess(m_processInfo.hProcess, &exitCode);
-    return exitCode == STILL_ACTIVE;
+    return m_child.active();
 }
 
 void
@@ -265,32 +301,20 @@ MSWindowsWatchdog::setFileLogOutputter(FileLogOutputter* outputter)
 }
 
 void
-MSWindowsWatchdog::startProcess()
+MSWindowsWatchdog::startProcess(std::string command, bool elevate)
 {
-    if (m_command.empty()) {
-        throw XMSWindowsWatchdogError("cannot start process, command is empty");
-    }
-
-    m_commandChanged = false;
-
-    if (m_processRunning) {
-        LOG_DEBUG("closing existing process to make way for new one");
-        shutdownProcess(m_processInfo.hProcess, m_processInfo.dwProcessId, 20);
-        m_processRunning = false;
-    }
-
     m_session.updateActiveSession();
 
-    BOOL createRet;
+    PROCESS_INFORMATION info{};
     if (!m_daemonized) {
-        createRet = doStartProcessAsSelf(m_command);
+        if (!doStartProcessAsSelf(command, info)) {
+            throw std::runtime_error(error_code_to_string_windows(GetLastError()));
+        }
     } else {
-        m_autoElevated = activeDesktopName() != "Default";
-
-        SECURITY_ATTRIBUTES sa{ 0 };
-        HANDLE userToken = getUserToken(&sa);
-        m_elevateProcess = m_autoElevated ? m_autoElevated : m_elevateProcess;
-        m_autoElevated = false;
+        elevate = elevate || activeDesktopName() != "Default";
+        SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
+        HANDLE userToken = getUserToken(&sa, elevate);
+        std::unique_ptr<void, decltype(&CloseHandle)> tokenOwner(userToken, CloseHandle);
 
         // patch by Jack Zhou and Henry Tung
         // set UIAccess to fix Windows 8 GUI interaction
@@ -298,34 +322,21 @@ MSWindowsWatchdog::startProcess()
         DWORD uiAccess = 1;
         SetTokenInformation(userToken, TokenUIAccess, &uiAccess, sizeof(DWORD));
 
-        createRet = doStartProcessAsUser(m_command, userToken, &sa);
-    }
-
-    if (!createRet) {
-        LOG_ERR("could not launch");
-        DWORD exitCode = 0;
-        GetExitCodeProcess(m_processInfo.hProcess, &exitCode);
-        LOG_ERR("exit code: %d", exitCode);
-        throw std::runtime_error(error_code_to_string_windows(GetLastError()));
-    }
-    else {
-        // wait for program to fail.
-        inputleap::this_thread_sleep(1);
-        if (!isProcessActive()) {
-            throw XMSWindowsWatchdogError("process immediately stopped");
+        if (!doStartProcessAsUser(command, userToken, &sa, info)) {
+            throw std::runtime_error(error_code_to_string_windows(GetLastError()));
         }
-
-        m_processRunning = true;
-        m_processFailures = 0;
-
-        LOG_DEBUG("started process, session=%i, elevated: %s, command=%s",
-            m_session.getActiveSessionId(),
-            m_elevateProcess ? "yes" : "no",
-            m_command.c_str());
     }
+
+    m_child.adopt(info);
+    if (m_child.waitForExit(1000)) {
+        throw XMSWindowsWatchdogError("process immediately stopped");
+    }
+
+    LOG_DEBUG("started process, session=%i, elevated: %s, command=%s",
+              m_session.getActiveSessionId(), elevate ? "yes" : "no", command.c_str());
 }
 
-BOOL MSWindowsWatchdog::doStartProcessAsSelf(std::string& command)
+BOOL MSWindowsWatchdog::doStartProcessAsSelf(std::string& command, PROCESS_INFORMATION& info)
 {
     DWORD creationFlags =
         NORMAL_PRIORITY_CLASS |
@@ -341,15 +352,12 @@ BOOL MSWindowsWatchdog::doStartProcessAsSelf(std::string& command)
     si.dwFlags |= STARTF_USESTDHANDLES;
 
     LOG_INFO("starting new process as self");
-    return CreateProcess(nullptr, LPSTR(command.c_str()), nullptr, nullptr, FALSE, creationFlags, nullptr, nullptr, &si, &m_processInfo);
+    return CreateProcess(nullptr, &command[0], nullptr, nullptr, FALSE, creationFlags, nullptr, nullptr, &si, &info);
 }
 
 BOOL MSWindowsWatchdog::doStartProcessAsUser(std::string& command, HANDLE userToken,
-                                             LPSECURITY_ATTRIBUTES sa)
+                                             LPSECURITY_ATTRIBUTES sa, PROCESS_INFORMATION& info)
 {
-    // clear, as we're reusing process info struct
-    ZeroMemory(&m_processInfo, sizeof(PROCESS_INFORMATION));
-
     STARTUPINFO si;
     ZeroMemory(&si, sizeof(STARTUPINFO));
     si.cb = sizeof(STARTUPINFO);
@@ -372,12 +380,15 @@ BOOL MSWindowsWatchdog::doStartProcessAsUser(std::string& command, HANDLE userTo
 
     // re-launch in current active user session
     LOG_INFO("starting new process as privileged user");
-    BOOL createRet = CreateProcessAsUser(userToken, nullptr, LPSTR(command.c_str()),
+    BOOL createRet = CreateProcessAsUser(userToken, nullptr, &command[0],
                                          sa, nullptr, TRUE, creationFlags,
-                                         environment, nullptr, &si, &m_processInfo);
+                                         environment, nullptr, &si, &info);
 
+    const DWORD error = GetLastError();
     DestroyEnvironmentBlock(environment);
-    CloseHandle(userToken);
+    if (!createRet) {
+        SetLastError(error);
+    }
 
     return createRet;
 }
@@ -386,15 +397,19 @@ void
 MSWindowsWatchdog::setCommand(const std::string& command, bool elevate)
 {
     LOG_INFO("service command updated");
-    m_command = command;
-    m_elevateProcess = elevate;
-    m_commandChanged = true;
-    m_processFailures = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_commandMutex);
+        m_command = command;
+        m_elevateProcess = elevate;
+        m_commandChanged = true;
+    }
+    m_commandReady.notify_one();
 }
 
 std::string
 MSWindowsWatchdog::getCommand() const
 {
+    // The worker holds m_commandMutex while taking the command/elevation snapshot.
     if (!m_autoDetectCommand) {
         return m_command;
     }
@@ -423,7 +438,14 @@ void MSWindowsWatchdog::output_loop()
     // +1 char for \0
     CHAR buffer[kOutputBufferSize + 1];
 
-    while (m_monitoring) {
+    while (m_readOutput) {
+
+        // Never block indefinitely in ReadFile on an idle pipe during stop.
+        DWORD available = 0;
+        if (!PeekNamedPipe(m_stdOutRead, nullptr, 0, nullptr, &available, nullptr) || !available) {
+            inputleap::this_thread_sleep(0.05);
+            continue;
+        }
 
         DWORD bytesRead;
         BOOL success = ReadFile(m_stdOutRead, buffer, kOutputBufferSize, &bytesRead, nullptr);
@@ -436,105 +458,37 @@ void MSWindowsWatchdog::output_loop()
         else {
             buffer[bytesRead] = '\0';
             m_ipcLogOutputter.write(kINFO, buffer);
-            if (m_fileLogOutputter != nullptr) {
-                m_fileLogOutputter->write(kINFO, buffer);
+            if (auto* outputter = m_fileLogOutputter.load()) {
+                outputter->write(kINFO, buffer);
             }
         }
     }
 }
 
-void
-MSWindowsWatchdog::shutdownProcess(HANDLE handle, DWORD pid, int timeout)
+bool MSWindowsWatchdog::shutdownProcess()
 {
-    DWORD exitCode;
-    GetExitCodeProcess(handle, &exitCode);
-    if (exitCode != STILL_ACTIVE) {
-        return;
+    // GUI stop, restart and service exit all act on the same owned process.
+    // A filename search can miss renamed binaries or target an unrelated session.
+    if (m_child.waitForExit(0)) {
+        return true;
     }
 
+    const DWORD pid = m_child.pid();
     IpcShutdownMessage shutdown;
     m_ipcServer.send(shutdown, kIpcClientNode);
-
-    // wait for process to exit gracefully.
-    double start = inputleap::current_time_seconds();
-    while (true) {
-
-        GetExitCodeProcess(handle, &exitCode);
-        if (exitCode != STILL_ACTIVE) {
-            // yay, we got a graceful shutdown. there should be no hook in use errors!
-            LOG_INFO("process %d was shutdown gracefully", pid);
-            break;
-        }
-        else {
-
-            double elapsed = (inputleap::current_time_seconds() - start);
-            if (elapsed > timeout) {
-                // if timeout reached, kill forcefully.
-                // calling TerminateProcess on InputLeap is very bad!
-                // it causes the hook DLL to stay loaded in some apps,
-                // making it impossible to start InputLeap again.
-                LOG_WARN("shutdown timed out after %d secs, forcefully terminating", (int)elapsed);
-                TerminateProcess(handle, kExitSuccess);
-                break;
-            }
-
-            inputleap::this_thread_sleep(1);
-        }
-    }
-}
-
-void
-MSWindowsWatchdog::shutdownExistingProcesses()
-{
-    // first we need to take a snapshot of the running processes
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        LOG_ERR("could not get process snapshot");
-        throw std::runtime_error(error_code_to_string_windows(GetLastError()));
+    if (m_child.waitForExit(20000)) {
+        LOG_INFO("process %lu was shutdown gracefully", pid);
+        return true;
     }
 
-    PROCESSENTRY32 entry;
-    entry.dwSize = sizeof(PROCESSENTRY32);
-
-    // get the first process, and if we can't do that then it's
-    // unlikely we can go any further
-    BOOL gotEntry = Process32First(snapshot, &entry);
-    if (!gotEntry) {
-        LOG_ERR("could not get first process entry");
-        throw std::runtime_error(error_code_to_string_windows(GetLastError()));
+    LOG_WARN("shutdown timed out for pid=%lu, forcefully terminating", pid);
+    TerminateProcess(m_child.handle(), kExitSuccess);
+    // TerminateProcess is asynchronous. Keep ownership until exit is confirmed.
+    if (!m_child.waitForExit(3000)) {
+        LOG_ERR("process %lu still running, deferring restart", pid);
+        return false;
     }
-
-    // now just iterate until we can find winlogon.exe pid
-    DWORD pid = 0;
-    while (gotEntry) {
-
-        // make sure we're not checking the system process
-        if (entry.th32ProcessID != 0) {
-
-            if (_stricmp(entry.szExeFile, "InputLeapc.exe") == 0 ||
-                _stricmp(entry.szExeFile, "InputLeaps.exe") == 0) {
-
-                HANDLE handle = OpenProcess(PROCESS_ALL_ACCESS, FALSE, entry.th32ProcessID);
-                shutdownProcess(handle, entry.th32ProcessID, 10);
-            }
-        }
-
-        // now move on to the next entry (if we're not at the end)
-        gotEntry = Process32Next(snapshot, &entry);
-        if (!gotEntry) {
-
-            DWORD err = GetLastError();
-            if (err != ERROR_NO_MORE_FILES) {
-
-                // only worry about error if it's not the end of the snapshot
-                LOG_ERR("could not get subsiquent process entry");
-                throw std::runtime_error(error_code_to_string_windows(GetLastError()));
-            }
-        }
-    }
-
-    CloseHandle(snapshot);
-    m_processRunning = false;
+    return true;
 }
 
 } // namespace inputleap

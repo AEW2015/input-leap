@@ -117,9 +117,6 @@ enum class EventType : std::uint32_t {
     */
     SOCKET_DISCONNECTED,
 
-    /// This is sent when the client doesn't want to reconnect after it disconnects from the server.
-    SOCKET_STOP_RETRY,
-
     OSX_SCREEN_CONFIRM_SLEEP,
 
     /** This event is sent whenever connection to EIS is established and a file descriptor for

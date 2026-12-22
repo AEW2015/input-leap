@@ -23,12 +23,13 @@ namespace inputleap {
 std::vector<std::uint8_t> generate_pseudo_random_bytes(std::size_t seed, std::size_t size)
 {
     std::mt19937_64 engine{seed};
-    std::uniform_int_distribution<int> dist{0, 255};
     std::vector<std::uint8_t> bytes;
 
     bytes.reserve(size);
     for (std::size_t i = 0; i < size; ++i) {
-        bytes.push_back(dist(engine));
+        // The engine sequence is portable. uniform_int_distribution maps it
+        // differently in MSVC and libstdc++, which changes the test vectors.
+        bytes.push_back(static_cast<std::uint8_t>(engine() >> 56));
     }
 
     return bytes;

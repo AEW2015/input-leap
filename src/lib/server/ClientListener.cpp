@@ -129,6 +129,12 @@ void ClientListener::handle_client_connecting()
     // has to call secure accept which may require retry
     if (security_level_ == ConnectionSecurityLevel::PLAINTEXT) {
         m_events->add_event(EventType::CLIENT_LISTENER_ACCEPTED, socket_ptr->get_event_target());
+    } else {
+        // A failed TLS handshake never emits CLIENT_LISTENER_ACCEPTED. Release
+        // that socket now instead of keeping it until the listener shuts down.
+        // On success StreamFilter replaces these handlers when it takes ownership.
+        m_events->add_handler(EventType::SOCKET_DISCONNECTED, socket_ptr->get_event_target(),
+                              [this, socket_ptr](const auto&) { client_sockets_.erase(socket_ptr); });
     }
 }
 

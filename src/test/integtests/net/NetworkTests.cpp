@@ -34,6 +34,10 @@
 #include "net/SocketMultiplexer.h"
 #include "net/NetworkAddress.h"
 #include "net/TCPSocketFactory.h"
+#include "net/FingerprintDatabase.h"
+#include "net/SecureUtils.h"
+#include "common/DataDirectories.h"
+#include "base/finally.h"
 #include "mt/Thread.h"
 #include "base/Log.h"
 #include <stdexcept>
@@ -42,6 +46,7 @@
 #include <sstream>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <stdio.h>
 
 namespace inputleap {
@@ -83,8 +88,9 @@ public:
     }
 
     void sendMockData(const EventTarget* eventTarget);
+    void transferToClient(ConnectionSecurityLevel security);
 
-    void sendToClient_mockData_handle_client_connected(const Event&, ClientListener* listener);
+    void sendToClient_mockData_handle_client_connected(ClientListener* listener, const std::string& bitmap);
     void sendToClient_mockData_file_receive_completed(const Event&);
 
     void sendToClient_mockFile_handle_client_connected(const Event&, ClientListener* listener);
@@ -106,6 +112,47 @@ public:
 
 TEST_F(NetworkTests, sendToClient_mockData)
 {
+    transferToClient(ConnectionSecurityLevel::PLAINTEXT);
+}
+
+TEST_F(NetworkTests, authenticatedLoopbackTransfer)
+{
+    // Use a new profile just for this process and trust only the ephemeral
+    // certificate shared by the two loopback endpoints.
+    const auto profile = fs::current_path() / ("test-tls-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(profile));
+    DataDirectories::profile(profile);
+    auto cleanup = finally([&] {
+        DataDirectories::profile({});
+        std::error_code error;
+        fs::remove_all(profile, error);
+    });
+    fs::create_directories(DataDirectories::ssl_fingerprints_path());
+    auto pem = DataDirectories::ssl_certificate_path().u8string();
+    generate_pem_self_signed_cert(pem);
+    FingerprintDatabase trust;
+    trust.add_trusted(get_pem_file_cert_fingerprint(pem, FingerprintType::SHA256));
+    trust.write(DataDirectories::trusted_servers_ssl_fingerprints_path());
+    trust.write(DataDirectories::trusted_clients_ssl_fingerprints_path());
+    transferToClient(ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED);
+}
+
+// Capture clipboard bytes at the client boundary without using the OS clipboard.
+class ClipboardTestClient : public Client {
+public:
+    using Client::Client;
+    void setClipboard(ClipboardID id, const IClipboard* clipboard) override
+    {
+        EXPECT_EQ(kClipboardClipboard, id);
+        ASSERT_TRUE(clipboard->open(0));
+        bitmap = clipboard->get(IClipboard::kBitmap);
+        clipboard->close();
+    }
+    std::string bitmap;
+};
+
+void NetworkTests::transferToClient(ConnectionSecurityLevel security)
+{
     // server and client
     NetworkAddress serverAddress(TEST_HOST, TEST_PORT);
 
@@ -115,17 +162,24 @@ TEST_F(NetworkTests, sendToClient_mockData)
     SocketMultiplexer serverSocketMultiplexer;
     ClientListener listener(serverAddress,
                             std::make_unique<TCPSocketFactory>(&m_events, &serverSocketMultiplexer),
-                            &m_events,
-                            ConnectionSecurityLevel::PLAINTEXT);
+                            &m_events, security);
     NiceMock<MockScreen> serverScreen;
     NiceMock<MockPrimaryClient> primaryClient;
     NiceMock<MockConfig> serverConfig;
     NiceMock<MockInputFilter> serverInputFilter;
 
+    std::string bitmap;
+    if (security == ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED) {
+        // Cross the socket buffer limit many times, including embedded nulls.
+        bitmap.resize(16000000);
+        for (std::size_t i = 0; i < bitmap.size(); ++i) {
+            bitmap[i] = static_cast<char>(i % 251);
+        }
+    }
     m_events.add_handler(EventType::CLIENT_LISTENER_CONNECTED, &listener,
-                         [this, &listener](const auto& e)
+                         [this, &listener, &bitmap](const auto&)
     {
-        sendToClient_mockData_handle_client_connected(e, &listener);
+        sendToClient_mockData_handle_client_connected(&listener, bitmap);
     });
 
     ON_CALL(serverConfig, isScreen(_)).WillByDefault(Return(true));
@@ -148,8 +202,8 @@ TEST_F(NetworkTests, sendToClient_mockData)
 
     ClientArgs clientArgs;
     clientArgs.m_enableDragDrop = true;
-    clientArgs.m_enableCrypto = false;
-    Client client(&m_events, "stub", serverAddress, clientSocketFactory, &clientScreen, clientArgs);
+    clientArgs.m_enableCrypto = security != ConnectionSecurityLevel::PLAINTEXT;
+    ClipboardTestClient client(&m_events, "stub", serverAddress, clientSocketFactory, &clientScreen, clientArgs);
 
     m_events.add_handler(EventType::FILE_RECEIVE_COMPLETED, &client,
                          [this](const auto& e)
@@ -161,6 +215,7 @@ TEST_F(NetworkTests, sendToClient_mockData)
 
     m_events.initQuitTimeout(10);
     m_events.loop();
+    EXPECT_TRUE(client.bitmap == bitmap);
     m_events.remove_handler(EventType::CLIENT_LISTENER_CONNECTED, &listener);
     m_events.remove_handler(EventType::FILE_RECEIVE_COMPLETED, &client);
     m_events.cleanupQuitTimeout();
@@ -346,8 +401,8 @@ TEST_F(NetworkTests, sendToServer_mockFile)
     m_events.cleanupQuitTimeout();
 }
 
-void NetworkTests::sendToClient_mockData_handle_client_connected(const Event&,
-                                                                 ClientListener* listener)
+void NetworkTests::sendToClient_mockData_handle_client_connected(ClientListener* listener,
+                                                                const std::string& bitmap)
 {
     Server* server = listener->getServer();
 
@@ -360,6 +415,15 @@ void NetworkTests::sendToClient_mockData_handle_client_connected(const Event&,
     server->adoptClient(bcp);
     server->setActive(bcp);
 
+    if (!bitmap.empty()) {
+        Clipboard clipboard;
+        clipboard.open(0);
+        clipboard.clear();
+        clipboard.add(IClipboard::kBitmap, bitmap);
+        clipboard.close();
+        client->setClipboardDirty(kClipboardClipboard, true);
+        client->setClipboard(kClipboardClipboard, &clipboard);
+    }
     sendMockData(server);
 }
 

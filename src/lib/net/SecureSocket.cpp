@@ -145,8 +145,9 @@ SecureSocket::secureAccept()
 TCPSocket::EJobResult
 SecureSocket::doRead()
 {
-    std::uint8_t buffer[4096];
-    memset(buffer, 0, sizeof(buffer));
+    // Drain a whole TLS record before yielding to the socket poller. Bytes
+    // buffered inside OpenSSL do not produce another Winsock read event.
+    std::uint8_t buffer[SSL3_RT_MAX_PLAIN_LENGTH];
     int bytesRead = 0;
     int status = 0;
 
@@ -563,6 +564,11 @@ SecureSocket::checkResult(int status, int& retry)
         break;
 
     case SSL_ERROR_WANT_WRITE:
+#if SYSAPI_WIN32
+        // OpenSSL bypasses ArchNetworkWinsock::writeSocket. Wait for FD_WRITE
+        // after backpressure instead of polling a full socket in a tight loop.
+        getSocket()->m_pollWrite = true;
+#endif
         // Need to make sure the socket is known to be writable so the impending
         // select action actually triggers on a write. This isn't necessary for
         // m_readable because the socket logic is always readable
@@ -648,7 +654,6 @@ std::string SecureSocket::getError()
 void
 SecureSocket::disconnect()
 {
-    sendEvent(EventType::SOCKET_STOP_RETRY);
     sendEvent(EventType::SOCKET_DISCONNECTED);
     sendEvent(EventType::STREAM_INPUT_SHUTDOWN);
 }

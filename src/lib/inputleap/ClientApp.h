@@ -23,6 +23,7 @@
 #include "net/Fwd.h"
 #include "inputleap/App.h"
 #include "ClientArgs.h"
+#include "ClientRestartTimer.h"
 
 namespace inputleap {
 
@@ -55,11 +56,8 @@ public:
     std::unique_ptr<Screen> create_screen() override;
     void updateStatus();
     void updateStatus(const std::string& msg);
-    void resetRestartTimeout();
-    double nextRestartTimeout();
     void handle_screen_error();
     std::unique_ptr<Screen> open_client_screen();
-    void handle_client_restart(const Event& event, EventQueueTimer* timer);
     void scheduleClientRestart(double retryTime);
     void handle_client_connected();
     void handle_client_failed(const Event& e);
@@ -82,6 +80,7 @@ private:
     Client* m_client;
     std::unique_ptr<inputleap::Screen> m_clientScreen;
     NetworkAddress* m_serverAddress;
+    ClientRestartTimer m_restartTimer;
 };
 
 } // namespace inputleap

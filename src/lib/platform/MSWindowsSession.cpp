@@ -22,6 +22,7 @@
 #include "base/Log.h"
 
 #include <Wtsapi32.h>
+#include <memory>
 
 namespace inputleap {
 
@@ -130,6 +131,7 @@ MSWindowsSession::getUserToken(LPSECURITY_ATTRIBUTES security)
         throw std::runtime_error(error_code_to_string_windows(GetLastError()));
     }
 
+    std::unique_ptr<void, decltype(&CloseHandle)> tokenOwner(sourceToken, CloseHandle);
     HANDLE newToken;
     if (!DuplicateTokenEx(
         sourceToken, TOKEN_ASSIGN_PRIMARY | TOKEN_ALL_ACCESS, security,

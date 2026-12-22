@@ -19,6 +19,7 @@
 #pragma once
 
 #include "platform/MSWindowsSession.h"
+#include "platform/MSWindowsWatchdogChild.h"
 #include "base/Fwd.h"
 #include "inputleap/Exceptions.h"
 #include "arch/IArchMultithread.h"
@@ -26,7 +27,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <string>
-#include <list>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 namespace inputleap {
 
@@ -43,7 +46,6 @@ public:
         IpcLogOutputter& ipcLogOutputter);
 
     void startAsync();
-    std::string getCommand() const;
     void setCommand(const std::string& command, bool elevate);
     void stop();
     bool isProcessActive();
@@ -52,19 +54,23 @@ public:
 private:
     void main_loop();
     void output_loop();
-    void shutdownProcess(HANDLE handle, DWORD pid, int timeout);
-    void shutdownExistingProcesses();
+    std::string getCommand() const;
+    bool shutdownProcess();
     HANDLE duplicateProcessToken(HANDLE process, LPSECURITY_ATTRIBUTES security);
-    HANDLE getUserToken(LPSECURITY_ATTRIBUTES security);
-    void startProcess();
-    BOOL doStartProcessAsUser(std::string& command, HANDLE userToken, LPSECURITY_ATTRIBUTES sa);
-    BOOL doStartProcessAsSelf(std::string& command);
+    HANDLE getUserToken(LPSECURITY_ATTRIBUTES security, bool elevated);
+    void startProcess(std::string command, bool elevate);
+    BOOL doStartProcessAsUser(std::string& command, HANDLE userToken, LPSECURITY_ATTRIBUTES sa,
+                              PROCESS_INFORMATION& info);
+    BOOL doStartProcessAsSelf(std::string& command, PROCESS_INFORMATION& info);
 
 private:
     Thread* m_thread;
     bool m_autoDetectCommand;
     std::string m_command;
-    bool m_monitoring;
+    std::mutex m_commandMutex;
+    std::condition_variable m_commandReady;
+    std::atomic<bool> m_monitoring;
+    std::atomic<bool> m_readOutput{true};
     bool m_commandChanged;
     HANDLE m_stdOutWrite;
     HANDLE m_stdOutRead;
@@ -73,11 +79,8 @@ private:
     IpcLogOutputter& m_ipcLogOutputter;
     bool m_elevateProcess;
     MSWindowsSession m_session;
-    PROCESS_INFORMATION m_processInfo;
-    int m_processFailures;
-    bool m_processRunning;
-    FileLogOutputter* m_fileLogOutputter;
-    bool m_autoElevated;
+    MSWindowsWatchdogChild m_child;
+    std::atomic<FileLogOutputter*> m_fileLogOutputter;
     bool m_daemonized;
 };
 
